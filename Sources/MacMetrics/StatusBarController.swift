@@ -8,7 +8,7 @@ final class StatusBarController: NSObject {
     private let store: MetricsStore
     private let settingsWindow: SettingsWindowController
     private var statusItems: [Metric: NSStatusItem] = [:]
-    private var metricButtons: [Metric: NSButton] = [:]
+    private var metricButtons: [Metric: NSStatusBarButton] = [:]
     private var panels: [Metric: NSPanel] = [:]
     private var hostingControllers: [Metric: NSHostingController<AnyView>] = [:]
     private var panelLayoutSignatures: [Metric: [Int]] = [:]
@@ -22,6 +22,9 @@ final class StatusBarController: NSObject {
     private var subscriptions = Set<AnyCancellable>()
     private var localClickMonitor: Any?
     private var globalClickMonitor: Any?
+    private var pendingMenuBarClick: (metric: Metric, button: Int)?
+    private var menuBarDismissal: DispatchWorkItem?
+    private var lastStatusActionTime: TimeInterval = 0
     private var idleTrim: DispatchWorkItem?
 
     init(preferences: AppPreferences) {
@@ -79,6 +82,7 @@ final class StatusBarController: NSObject {
     }
 
     private func dismissPanel(_ metric: Metric) {
+        cancelMenuBarDismissal()
         panels[metric]?.orderOut(nil)
         // Release the hosting graph and glass backing after the event completes.
         DispatchQueue.main.async { [weak self] in
@@ -181,13 +185,20 @@ final class StatusBarController: NSObject {
             guard lastLabels[metric] != label || lastRedState[metric] != red else { continue }
             lastLabels[metric] = label
             lastRedState[metric] = red
-            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: red ? NSColor.systemRed : NSColor.labelColor]
+            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: red ? NSColor.systemRed : NSColor.black]
             let title = NSAttributedString(string: label, attributes: attributes)
+            let size = title.size()
+            let image = NSImage(size: NSSize(width: ceil(size.width), height: ceil(size.height)), flipped: false) { rect in
+                title.draw(at: NSPoint(x: rect.minX, y: rect.minY))
+                return true
+            }
+            // AppKit applies the menu bar's appearance and dimming to template images.
+            image.isTemplate = !red
             let expanded = label.contains("100%")
-            let width = expanded ? ceil(title.size().width) + 16 : 45
+            let width = expanded ? image.size.width + 16 : 45
             if statusItems[metric]?.length != width { statusItems[metric]?.length = width }
-            metricButtons[metric]?.attributedTitle = title
-            let accessibleValue = metric == .gpu && snapshot.gpuPercent == nil
+            metricButtons[metric]?.image = image
+            let accessibleValue = label.contains("–")
                 ? "unavailable" : String(label.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             metricButtons[metric]?.setAccessibilityLabel("\(metric.rawValue) usage: \(accessibleValue)")
         }
@@ -199,7 +210,6 @@ final class StatusBarController: NSObject {
         // Each metric is an independent system status item, with its own native
         // button and highlight. Creating them consecutively keeps the initial
         // layout adjacent; macOS owns their subsequent positioning.
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         for metric in [Metric.memory, .gpu, .cpu] {
             let item = NSStatusBar.system.statusItem(withLength: 45)
             item.autosaveName = "MacMetrics.\(metric.rawValue)"
@@ -208,11 +218,7 @@ final class StatusBarController: NSObject {
             button.action = #selector(togglePopover(_:))
             button.tag = Metric.allCases.firstIndex(of: metric) ?? 0
             button.focusRingType = .none
-            button.font = font
-            button.cell?.wraps = false
-            button.cell?.usesSingleLineMode = true
-            button.cell?.lineBreakMode = .byClipping
-            button.toolTip = "\(metric.rawValue) usage"
+            button.imagePosition = .imageOnly
             button.setAccessibilityHelp("Click to view \(metric.rawValue) details.")
             statusItems[metric] = item
             metricButtons[metric] = button
@@ -253,88 +259,129 @@ final class StatusBarController: NSObject {
     }
 
     private func installOutsideClickMonitors() {
-        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+        let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp]
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [mouseEvents, .keyDown]) { [weak self] event in
             guard let self else { return event }
-            if event.type == .keyDown && event.keyCode == 53,
-               let metric = self.panels.first(where: { $0.value.isVisible && $0.value.isKeyWindow })?.key {
+            if event.type == .keyDown {
+                guard event.keyCode == 53, let metric = self.store.activeMetric,
+                      self.panels[metric]?.isKeyWindow == true else { return event }
                 if !(self.store.searchQueries[metric] ?? "").isEmpty {
                     self.store.searchQueries[metric] = ""
                 } else {
-                    self.dismissPanel(metric)
-                    self.store.hide(metric)
-                    self.metricButtons[metric]?.state = .off
+                    self.closePanel(metric)
                 }
                 return nil
             }
-            if event.type == .rightMouseDown {
-                let point = NSEvent.mouseLocation
-                for item in self.statusItems.values {
-                    guard let button = item.button, let window = button.window,
-                          window.convertToScreen(button.convert(button.bounds, to: nil)).contains(point) else { continue }
-                    let menu = NSMenu()
-                    let quit = NSMenuItem(title: "Quit Mac Metrics", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-                    quit.target = NSApp
-                    menu.addItem(quit)
-                    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
-                    return nil
-                }
+
+            if event.type == .rightMouseDown,
+               let button = self.metricButtons.values.first(where: {
+                   event.window != nil && event.window === $0.window
+               }) {
+                self.showStatusMenu(at: button)
+                return nil
             }
-            if event.type != .keyDown { self.closePopoversIfOutside(NSEvent.mouseLocation) }
+            self.handleOutsideClick(event)
             return event
         }
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self] event in
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                self.closePopoversIfOutside(NSEvent.mouseLocation)
+                self.handleOutsideClick(event)
             }
         }
     }
 
-    private func closePopoversIfOutside(_ point: NSPoint) {
-        guard panels.values.contains(where: \.isVisible) else { return }
-        let clickedStatusButton = statusItems.values.contains { item in
-            guard item.isVisible, let button = item.button, let window = button.window else { return false }
-            return window.convertToScreen(button.convert(button.bounds, to: nil)).contains(point)
-        }
-        if clickedStatusButton { return }
+    private func showStatusMenu(at button: NSStatusBarButton) {
+        let menu = NSMenu()
+        let quit = NSMenuItem(title: "Quit Mac Metrics", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        quit.target = NSApp
+        menu.addItem(quit)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
+    }
 
-        for (metric, panel) in panels where panel.isVisible {
-            if !panel.frame.contains(point) {
-                dismissPanel(metric)
-                store.hide(metric)
-                metricButtons[metric]?.state = .off
-            }
+    private func handleOutsideClick(_ event: NSEvent) {
+        if event.type == .leftMouseUp || event.type == .rightMouseUp {
+            finishMenuBarClick(button: event.buttonNumber)
+            return
         }
+
+        cancelMenuBarDismissal()
+        guard let metric = store.activeMetric, let panel = panels[metric] else { return }
+        if let window = event.window,
+           window === panel || metricButtons.values.contains(where: { $0.window === window }) { return }
+
+        let point = screenLocation(of: event)
+        guard !panel.frame.contains(point) else { return }
+        if NSScreen.screens.contains(where: { screen in
+            let frame = screen.frame
+            let menuBarHeight = max(NSStatusBar.system.thickness, frame.maxY - screen.visibleFrame.maxY)
+            return point.x >= frame.minX && point.x < frame.maxX &&
+                point.y <= frame.maxY && point.y >= frame.maxY - menuBarHeight
+        }) {
+            // Control Center can deliver a global mouse event before it forwards
+            // the status item's action. Let the button finish the same click first.
+            guard event.timestamp > lastStatusActionTime else { return }
+            pendingMenuBarClick = (metric, event.buttonNumber)
+            return
+        }
+
+        closePanel(metric)
+    }
+
+    private func screenLocation(of event: NSEvent) -> NSPoint {
+        if let location = event.cgEvent?.location, let primaryScreen = NSScreen.screens.first {
+            return NSPoint(x: location.x, y: primaryScreen.frame.maxY - location.y)
+        }
+        return event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+    }
+
+    private func finishMenuBarClick(button: Int) {
+        guard let click = pendingMenuBarClick, click.button == button else { return }
+        pendingMenuBarClick = nil
+        let dismissal = DispatchWorkItem { [weak self] in
+            guard let self, self.store.activeMetric == click.metric else { return }
+            self.closePanel(click.metric)
+        }
+        menuBarDismissal = dismissal
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120), execute: dismissal)
+    }
+
+    private func cancelMenuBarDismissal() {
+        pendingMenuBarClick = nil
+        menuBarDismissal?.cancel()
+        menuBarDismissal = nil
+    }
+
+    private func closePanel(_ metric: Metric) {
+        store.hide(metric)
+        dismissPanel(metric)
+        metricButtons[metric]?.state = .off
     }
 
     @objc private func togglePopover(_ sender: NSButton) {
         guard Metric.allCases.indices.contains(sender.tag) else { return }
         let metric = Metric.allCases[sender.tag]
+        lastStatusActionTime = ProcessInfo.processInfo.systemUptime
+        cancelMenuBarDismissal()
+        if store.activeMetric == metric {
+            closePanel(metric)
+            return
+        }
         preparePanel(for: metric)
         guard let panel = panels[metric], let hostingController = hostingControllers[metric] else { return }
-        for (otherMetric, otherPanel) in panels where otherMetric != metric && otherPanel.isVisible {
-            dismissPanel(otherMetric)
-            store.hide(otherMetric)
-            metricButtons[otherMetric]?.state = .off
-        }
-        if panel.isVisible {
-            dismissPanel(metric)
-            store.hide(metric)
-            metricButtons[metric]?.state = .off
-        } else {
-            store.show(metric)
-            sender.state = .on
-            hostingController.view.layoutSubtreeIfNeeded()
-            let size = hostingController.sizeThatFits(in: NSSize(width: 340, height: 900))
-            let height = max(210, size.height)
-            panel.setContentSize(NSSize(width: 340, height: height))
-            panelLayoutSignatures[metric] = layoutSignature(for: metric)
-            position(panel, below: sender)
-            panel.makeKeyAndOrderFront(nil)
-            // Finish layout with the actual window geometry before its first display.
-            hostingController.view.needsLayout = true
-            hostingController.view.layoutSubtreeIfNeeded()
-        }
+        if let otherMetric = store.activeMetric { closePanel(otherMetric) }
+        store.show(metric)
+        sender.state = .on
+        hostingController.view.layoutSubtreeIfNeeded()
+        let size = hostingController.sizeThatFits(in: NSSize(width: 340, height: 900))
+        let height = max(210, size.height)
+        panel.setContentSize(NSSize(width: 340, height: height))
+        panelLayoutSignatures[metric] = layoutSignature(for: metric)
+        position(panel, below: sender)
+        panel.makeKeyAndOrderFront(nil)
+        // Finish layout with the actual window geometry before its first display.
+        hostingController.view.needsLayout = true
+        hostingController.view.layoutSubtreeIfNeeded()
     }
 
     private func position(_ panel: NSPanel, below button: NSView) {

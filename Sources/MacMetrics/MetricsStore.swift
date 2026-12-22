@@ -48,15 +48,12 @@ final class MetricsStore: ObservableObject {
     @Published private(set) var selectedCPUDetail: (performance: Double, efficiency: Double)?
     var selectedCPUPID: Int32? {
         didSet {
+            guard oldValue != selectedCPUPID else { return }
             selectedCPUDetail = nil
-            refresh()
+            if activeMetric == .cpu { refresh() }
         }
     }
-    private var engagement: Double = 0
-    private var lastOpen: Double?
-    private var warmUntil: Double = 0
-    private var warmDuration: Double = 60
-    private var keepsDetailsWarm: Bool { activeMetric != nil || ProcessInfo.processInfo.systemUptime < warmUntil }
+    private var clearDetailsOnRefresh = false
     @Published private(set) var gpuAttributionAvailable: Bool?
 
     private let logicalCoreCount = max(1, ProcessInfo.processInfo.processorCount)
@@ -92,11 +89,6 @@ final class MetricsStore: ObservableObject {
     func show(_ metric: Metric) {
         idleCleanupTask?.cancel()
         idleCleanupTask = nil
-        let now = ProcessInfo.processInfo.systemUptime
-        if let lastOpen { engagement *= exp(-(now - lastOpen) / 120) }
-        engagement = min(6, engagement + 1)
-        lastOpen = now
-        warmDuration = min(300, 30 + engagement * 30)
         activeMetric = metric
         restoreSelection(for: metric)
         scheduleRefreshTimer()
@@ -106,16 +98,15 @@ final class MetricsStore: ObservableObject {
     func hide(_ metric: Metric) {
         guard activeMetric == metric else { return }
         activeMetric = nil
-        warmUntil = ProcessInfo.processInfo.systemUptime + warmDuration
         selectedCPUPID = nil
         scheduleRefreshTimer()
         idleCleanupTask?.cancel()
-        let retention = warmDuration
         idleCleanupTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(retention)) } catch { return }
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
             guard let self, self.activeMetric == nil else { return }
             self.processIcons.removeAll()
             self.snapshot.processUsage.removeAll()
+            self.clearDetailsOnRefresh = true
             self.refresh()
         }
     }
@@ -134,6 +125,13 @@ final class MetricsStore: ObservableObject {
             return
         }
 
+        guard let start = process.start,
+              start.seconds == UInt64(identity.pbi_start_tvsec),
+              start.microseconds == UInt64(identity.pbi_start_tvusec) else {
+            terminationFailure = "\(process.name) has already exited. Refresh the list and try again."
+            return
+        }
+
         let succeeded: Bool
         if let application = NSRunningApplication(processIdentifier: process.pid) {
             succeeded = application.forceTerminate()
@@ -146,12 +144,10 @@ final class MetricsStore: ObservableObject {
         }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(1))
-            guard let self, let metric = self.activeMetric, metric != .gpu else { return }
-            self.refreshProcesses(for: metric)
+            guard let self, self.activeMetric != nil else { return }
+            self.refresh()
         }
     }
-
-    func refreshProcesses(for metric: Metric) { refresh() }
 
     func processIcon(for pid: Int32) -> NSImage? {
         if let cachedIcon = processIcons[pid] { return cachedIcon }
@@ -198,19 +194,20 @@ final class MetricsStore: ObservableObject {
         guard !sampling else { refreshPending = true; return }
         sampling = true
         let active = activeMetric
-        let warm = keepsDetailsWarm
+        let clearDetails = clearDetailsOnRefresh
+        clearDetailsOnRefresh = false
         let selected = selectedCPUPID
         let qos: DispatchQoS = active == nil ? .background : .utility
         let sampler = self.sampler
         samplingQueue.async(qos: qos, flags: .enforceQoS) { [weak self] in
-            let result = autoreleasepool { sampler.collect(active: active, warm: warm, selected: selected) }
+            let result = autoreleasepool { sampler.collect(active: active, selected: selected, clearDetails: clearDetails) }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.sampling = false
                 self.objectWillChange.send()
                 self.batchingSnapshot = true
                 var snapshot = result.snapshot
-                if !self.keepsDetailsWarm { snapshot.processUsage.removeAll() }
+                if self.clearDetailsOnRefresh { snapshot.processUsage.removeAll() }
                 self.snapshot = snapshot
                 self.batchingSnapshot = false
                 if self.selectedCPUPID == result.selectedPID {

@@ -17,7 +17,6 @@ final class MetricsSampler: @unchecked Sendable {
         return formatter
     }()
     private var activeMetric: Metric?
-    private var keepsDetailsWarm = false
     private var selectedCPUPID: Int32?
     private var selectedCPUDetail: (performance: Double, efficiency: Double)?
     private var gpuAttributionAvailable: Bool?
@@ -38,41 +37,54 @@ final class MetricsSampler: @unchecked Sendable {
     }()
     private struct ProcessorTicks { let user: UInt32; let system: UInt32; let idle: UInt32; let nice: UInt32 }
 
-    func collect(active: Metric?, warm: Bool, selected: Int32?) -> Result {
+    func collect(active: Metric?, selected: Int32?, clearDetails: Bool) -> Result {
+        if clearDetails {
+            snapshot.processUsage.removeAll()
+            processNames.removeAll()
+            splitCache.removeAll()
+        }
+        if activeMetric != active {
+            previousProcesses.removeAll()
+            gpuBaseline.removeAll()
+            gpuSampleTime = nil
+        }
         activeMetric = active
-        keepsDetailsWarm = warm
         if selectedCPUPID != selected {
             selectedCPUPID = selected
             cpuDetailBaseline = nil
             selectedCPUDetail = nil
         }
         snapshot.cpuPercent = readSystemCPU()
-        let memory = readMemory()
-        snapshot.memoryUsed = memory.used
-        snapshot.memoryTotal = memory.total
-        snapshot.memoryPercent = memory.total == 0 ? 0 : Double(memory.used) / Double(memory.total) * 100
-        var swap = xsw_usage()
-        var size = MemoryLayout<xsw_usage>.size
-        if sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 {
-            snapshot.swapUsed = swap.xsu_used; snapshot.swapTotal = swap.xsu_total
-        }
-        snapshot.gpuPercent = readGPUUtilization()
-        snapshot.updatedAt = Date()
-        sampleSelectedCPU()
-        if warm {
-            sampleGPUProcesses()
-            let start = ProcessInfo.processInfo.systemUptime
-            let processes = readProcesses(includeFootprint: true)
-            let now = (start + ProcessInfo.processInfo.systemUptime) / 2
-            applyProcessSample(processes, sampledAt: now, for: .cpu)
-            applyProcessSample(processes, sampledAt: now, for: .memory)
+        if let memory = readMemory() {
+            snapshot.memoryUsed = memory.used
+            snapshot.memoryTotal = memory.total
+            snapshot.memoryPercent = Double(memory.used) / Double(memory.total) * 100
         } else {
-            snapshot.processUsage.removeAll()
-            previousProcesses.removeAll()
-            processNames.removeAll()
-            gpuBaseline.removeAll()
-            gpuSampleTime = nil
-            splitCache.removeAll()
+            snapshot.memoryPercent = nil
+        }
+        if active == .memory {
+            var swap = xsw_usage()
+            var size = MemoryLayout<xsw_usage>.size
+            let hasSwap = sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0
+            snapshot.swapUsed = hasSwap ? swap.xsu_used : nil
+            snapshot.swapTotal = hasSwap ? swap.xsu_total : nil
+        }
+        let gpu = readGPUUtilization()
+        snapshot.gpuPercent = gpu?.percent
+        snapshot.gpuSource = gpu?.source
+        snapshot.updatedAt = Date()
+        switch active {
+        case .cpu, .memory:
+            guard let active else { break }
+            sampleSelectedCPU()
+            let start = ProcessInfo.processInfo.systemUptime
+            let processes = readProcesses(includeFootprint: active == .memory)
+            let now = (start + ProcessInfo.processInfo.systemUptime) / 2
+            applyProcessSample(processes, sampledAt: now, for: active)
+        case .gpu:
+            sampleGPUProcesses()
+        case nil:
+            break
         }
         return Result(snapshot: snapshot, selectedPID: selected, detail: selectedCPUDetail, gpuAvailable: gpuAttributionAvailable)
     }
@@ -106,7 +118,13 @@ final class MetricsSampler: @unchecked Sendable {
 
     private func sampleGPUProcesses() {
         var roots: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &roots) == KERN_SUCCESS else { return }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &roots) == KERN_SUCCESS else {
+            gpuAttributionAvailable = false
+            snapshot.processUsage[.gpu] = []
+            gpuBaseline.removeAll()
+            gpuSampleTime = nil
+            return
+        }
         defer { IOObjectRelease(roots) }
         var current: [UInt64: (pid: Int32, time: UInt64)] = [:]
         var names: [Int32: String] = [:]
@@ -139,6 +157,10 @@ final class MetricsSampler: @unchecked Sendable {
         gpuAttributionAvailable = !current.isEmpty
         let now = ProcessInfo.processInfo.systemUptime
         defer { gpuBaseline = current; gpuSampleTime = now }
+        if current.isEmpty {
+            snapshot.processUsage[.gpu] = []
+            return
+        }
         guard let priorTime = gpuSampleTime else { return }
         var deltas: [Int32: UInt64] = [:]
         for (id, sample) in current {
@@ -146,19 +168,26 @@ final class MetricsSampler: @unchecked Sendable {
             deltas[sample.pid, default: 0] += sample.time - prior.time
         }
         snapshot.processUsage[.gpu] = deltas.map { pid, delta in
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            let start = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size
+                ? ProcessStart(seconds: UInt64(info.pbi_start_tvsec), microseconds: UInt64(info.pbi_start_tvusec)) : nil
             let percent = Double(delta) / 1_000_000_000 / max(0.001, now - priorTime) * 100
             return ProcessUsage(pid: pid, name: names[pid] ?? "Process", value: percent,
-                                detail: String(format: "%.1f%%", percent), icon: nil)
+                                detail: String(format: "%.1f%%", percent), icon: nil, start: start)
         }.sorted { $0.value > $1.value }
     }
 
+    private typealias ProcessSample = (pid: Int32, name: String, start: ProcessStart, cpuAbsoluteTime: UInt64, footprint: UInt64?)
+
     private func applyProcessSample(
-        _ current: [(pid: Int32, name: String, cpuAbsoluteTime: UInt64, footprint: UInt64?)],
+        _ current: [ProcessSample],
         sampledAt now: TimeInterval,
         for metric: Metric
     ) {
+        let hasCPUBaseline = !previousProcesses.isEmpty
         let elapsed = max(0.001, now - previousProcessSample)
-        let ranked: [(pid: Int32, name: String, value: Double, detail: String)]
+        let ranked: [(pid: Int32, name: String, start: ProcessStart, value: Double, detail: String)]
 
         if metric == .cpu {
             ranked = current.compactMap { process in
@@ -168,14 +197,14 @@ final class MetricsSampler: @unchecked Sendable {
                 // Normalize process CPU time to the whole machine, matching the
                 // system CPU scale. One occupied core on an 8-core Mac is 12.5%.
                 let percent = Double(delta) * cpuNanosecondsPerTick / (elapsed * 1_000_000_000 * Double(logicalCoreCount)) * 100
-                return (process.pid, process.name, percent, String(format: "%.1f%%", percent))
+                return (process.pid, process.name, process.start, percent, String(format: "%.1f%%", percent))
             }.sorted { $0.value == $1.value ? $0.pid < $1.pid : $0.value > $1.value }
         } else {
-            let total = max(1, snapshot.memoryTotal)
+            let total = max(1, ProcessInfo.processInfo.physicalMemory)
             ranked = current.compactMap { process in
                 guard let footprint = process.footprint else { return nil }
                 let percent = Double(footprint) / Double(total) * 100
-                return (process.pid, process.name, percent, byteFormatter.string(fromByteCount: Int64(footprint)))
+                return (process.pid, process.name, process.start, percent, byteFormatter.string(fromByteCount: Int64(footprint)))
             }.sorted { $0.value == $1.value ? $0.pid < $1.pid : $0.value > $1.value }
         }
 
@@ -185,7 +214,8 @@ final class MetricsSampler: @unchecked Sendable {
                 name: process.name,
                 value: process.value,
                 detail: process.detail,
-                icon: nil
+                icon: nil,
+                start: process.start
             )
         }
 
@@ -193,10 +223,10 @@ final class MetricsSampler: @unchecked Sendable {
             previousProcesses = Dictionary(uniqueKeysWithValues: current.map { ($0.pid, $0.cpuAbsoluteTime) })
             previousProcessSample = now
         }
-        snapshot.processUsage[metric] = usage
+        if metric != .cpu || hasCPUBaseline || current.isEmpty { snapshot.processUsage[metric] = usage }
     }
 
-    private func readSystemCPU() -> Double {
+    private func readSystemCPU() -> Double? {
         var processorCount: natural_t = 0
         var processorInfo: processor_info_array_t?
         var processorInfoCount: mach_msg_type_number_t = 0
@@ -208,8 +238,11 @@ final class MetricsSampler: @unchecked Sendable {
             &processorInfoCount
         )
         guard result == KERN_SUCCESS,
-              let processorInfo,
-              processorCount > 0 else { return snapshot.cpuPercent }
+              let processorInfo else {
+            previousProcessorTicks.removeAll()
+            snapshot.cpuCoreGroups.removeAll()
+            return nil
+        }
 
         defer {
             let byteCount = vm_size_t(processorInfoCount) * vm_size_t(MemoryLayout<integer_t>.size)
@@ -218,6 +251,11 @@ final class MetricsSampler: @unchecked Sendable {
 
         let values = UnsafeBufferPointer(start: processorInfo, count: Int(processorInfoCount))
         let ticksPerProcessor = MemoryLayout<processor_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size
+        guard processorCount > 0, Int(processorCount) * ticksPerProcessor <= values.count else {
+            previousProcessorTicks.removeAll()
+            snapshot.cpuCoreGroups.removeAll()
+            return nil
+        }
         let currentTicks = (0..<Int(processorCount)).map { index in
             let offset = index * ticksPerProcessor
             return ProcessorTicks(
@@ -231,7 +269,7 @@ final class MetricsSampler: @unchecked Sendable {
         guard currentTicks.count == previousProcessorTicks.count else {
             previousProcessorTicks = currentTicks
             snapshot.cpuCoreGroups = []
-            return 0
+            return nil
         }
 
         var totalBusy: UInt64 = 0
@@ -249,8 +287,8 @@ final class MetricsSampler: @unchecked Sendable {
         }
 
         previousProcessorTicks = currentTicks
-        if keepsDetailsWarm { snapshot.cpuCoreGroups = makeCoreGroups(from: perCoreUsage) }
-        return totalTicks == 0 ? snapshot.cpuPercent : Double(totalBusy) / Double(totalTicks) * 100
+        if activeMetric == .cpu { snapshot.cpuCoreGroups = makeCoreGroups(from: perCoreUsage) }
+        return totalTicks == 0 ? nil : Double(totalBusy) / Double(totalTicks) * 100
     }
 
     private func makeCoreGroups(from usage: [Double]) -> [CPUCoreGroup] {
@@ -286,7 +324,7 @@ final class MetricsSampler: @unchecked Sendable {
         return result
     }
 
-    private func readMemory() -> (used: UInt64, total: UInt64) {
+    private func readMemory() -> (used: UInt64, total: UInt64)? {
         var vm = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &vm) {
@@ -295,7 +333,7 @@ final class MetricsSampler: @unchecked Sendable {
             }
         }
         let total = UInt64(ProcessInfo.processInfo.physicalMemory)
-        guard result == KERN_SUCCESS else { return (snapshot.memoryUsed, total) }
+        guard result == KERN_SUCCESS, total > 0 else { return nil }
         // Anonymous app pages minus purgeable pages, plus wired and compressed
         // storage. Reclaimable file cache is excluded, as in Activity Monitor.
         let appPages = UInt64(vm.internal_page_count) > UInt64(vm.purgeable_count)
@@ -305,30 +343,41 @@ final class MetricsSampler: @unchecked Sendable {
         snapshot.memoryWired = UInt64(vm.wire_count) * pageSize
         snapshot.memoryCompressed = UInt64(vm.compressor_page_count) * pageSize
         let usedPages = appPages + UInt64(vm.wire_count) + UInt64(vm.compressor_page_count)
-        return (min(total, usedPages * UInt64(getpagesize())), total)
+        return (min(total, usedPages * pageSize), total)
     }
 
-    private func readGPUUtilization() -> Double? {
+    private func readGPUUtilization() -> (percent: Double, source: String)? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault,
                                           IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
+        var selected: (id: UInt64, percent: Double, source: String)?
+        var count = 0
         var service = IOIteratorNext(iterator)
         while service != 0 {
-            defer { IOObjectRelease(service) }
-            guard let stats = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else {
-                service = IOIteratorNext(iterator)
-                continue
-            }
-            for key in ["Device Utilization %", "GPU Activity(%)", "GPU Busy %"] {
-                if let value = stats[key] as? NSNumber { return min(100, max(0, value.doubleValue)) }
-            }
+            let entry = service
+            defer { IOObjectRelease(entry) }
             service = IOIteratorNext(iterator)
+            count += 1
+            var id: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(entry, &id) == KERN_SUCCESS,
+                  selected.map({ id < $0.id }) ?? true,
+                  let stats = IORegistryEntryCreateCFProperty(entry, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { continue }
+            for key in ["Device Utilization %", "GPU Activity(%)", "GPU Busy %"] {
+                guard let value = (stats[key] as? NSNumber)?.doubleValue, value.isFinite else { continue }
+                let model = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, "model" as CFString, kCFAllocatorDefault, IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
+                let name = (model as? String) ?? (model as? Data).map {
+                    String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+                }
+                selected = (id, min(100, max(0, value)), name.flatMap { $0.isEmpty ? nil : $0 } ?? "Accelerator \(count)")
+                break
+            }
         }
-        return nil
+        guard let selected else { return nil }
+        return (selected.percent, count > 1 ? selected.source : "")
     }
 
-    private func readProcesses(includeFootprint: Bool) -> [(pid: Int32, name: String, cpuAbsoluteTime: UInt64, footprint: UInt64?)] {
+    private func readProcesses(includeFootprint: Bool) -> [ProcessSample] {
         let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard byteCount > 0 else { return [] }
         var pids = [pid_t](repeating: 0, count: Int(byteCount) / MemoryLayout<pid_t>.size + 16)
@@ -363,7 +412,7 @@ final class MetricsSampler: @unchecked Sendable {
                 processNames[pid] = (seconds, microseconds, name)
             }
             let footprint: UInt64? = includeFootprint ? usage.ri_phys_footprint : nil
-            return (pid, name, usage.ri_user_time + usage.ri_system_time, footprint)
+            return (pid, name, ProcessStart(seconds: seconds, microseconds: microseconds), usage.ri_user_time + usage.ri_system_time, footprint)
         }
     }
 

@@ -157,7 +157,7 @@ private struct SettingsView: View {
                         .fixedSize()
                     }
                 }
-                Text("When panels are closed, updates run no faster than every 5 seconds. Opening a panel warms all process lists. Frequent use keeps them ready longer.")
+                Text("When panels are closed, updates run no faster than every 5 seconds. Only the open panel updates its process list. Recent lists are cached for up to a minute.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

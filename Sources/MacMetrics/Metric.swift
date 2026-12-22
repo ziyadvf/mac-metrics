@@ -25,17 +25,23 @@ enum Metric: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct ProcessStart: Equatable {
+    let seconds: UInt64
+    let microseconds: UInt64
+}
+
 struct ProcessUsage: Identifiable, Equatable {
     let pid: Int32
     let name: String
     let value: Double
     let detail: String
     let icon: NSImage?
+    var start: ProcessStart? = nil
     var isRunning = true
     var id: Int32 { pid }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.pid == rhs.pid && lhs.name == rhs.name && lhs.value == rhs.value && lhs.detail == rhs.detail && lhs.isRunning == rhs.isRunning
+        lhs.pid == rhs.pid && lhs.start == rhs.start && lhs.name == rhs.name && lhs.value == rhs.value && lhs.detail == rhs.detail && lhs.isRunning == rhs.isRunning
     }
 }
 
@@ -44,8 +50,9 @@ struct ProcessListOrder {
         guard preserveOrder else { return incoming }
         let updated = Dictionary(uniqueKeysWithValues: incoming.map { ($0.pid, $0) })
         let existingIDs = Set(current.map(\.pid))
-        let stable = current.map { process in
+        let stable = current.compactMap { process -> ProcessUsage? in
             if let refreshed = updated[process.pid] { return refreshed }
+            guard process.isRunning else { return nil }
             var ended = process
             ended.isRunning = false
             return ended
@@ -70,9 +77,10 @@ struct CPUCoreGroup: Identifiable {
 }
 
 struct MetricSnapshot {
-    var cpuPercent: Double = 0
+    var cpuPercent: Double?
     var gpuPercent: Double?
-    var memoryPercent: Double = 0
+    var gpuSource: String?
+    var memoryPercent: Double?
     var memoryUsed: UInt64 = 0
     var memoryTotal: UInt64 = 0
     var memoryApps: UInt64 = 0

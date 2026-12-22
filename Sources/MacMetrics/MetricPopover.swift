@@ -22,15 +22,16 @@ struct MetricPopover: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
-    private var value: Double {
+    private var measuredValue: Double? {
         switch metric {
         case .cpu: store.snapshot.cpuPercent
-        case .gpu: store.snapshot.gpuPercent ?? 0
+        case .gpu: store.snapshot.gpuPercent
         case .memory: store.snapshot.memoryPercent
         }
     }
 
-    private var hasValue: Bool { metric != .gpu || store.snapshot.gpuPercent != nil }
+    private var value: Double { measuredValue ?? 0 }
+    private var hasValue: Bool { measuredValue != nil }
 
     var body: some View {
         Group {
@@ -39,7 +40,8 @@ struct MetricPopover: View {
     }
 
     private var panelContent: some View {
-        VStack(spacing: 0) {
+        let processes = filteredProcesses
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
             metricSummary
 
@@ -71,7 +73,7 @@ struct MetricPopover: View {
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 if metric != .gpu {
-                    Text("\(filteredProcesses.count) · % of \(metric == .cpu ? "CPU" : "RAM")")
+                    Text("\(processes.count) · % of \(metric == .cpu ? "CPU" : "RAM")")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -85,7 +87,7 @@ struct MetricPopover: View {
             .padding(.horizontal, 16)
             .padding(.top, 15)
 
-            processList
+            processList(processes)
                 .padding(.top, 8)
 
             VStack(spacing: 0) {
@@ -205,12 +207,12 @@ struct MetricPopover: View {
         .background(Color.primary.opacity(colorScheme == .dark ? 0.065 : 0.035), in: RoundedRectangle(cornerRadius: 6))
     }
 
-    private var processList: some View {
+    private func processList(_ processes: [ProcessUsage]) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVStack(spacing: 2) {
                     Color.clear.frame(height: 0).id("process-list-top")
-                    if filteredProcesses.isEmpty {
+                    if processes.isEmpty {
                         if metric == .gpu && store.gpuAttributionAvailable == false {
                             Text("GPU process counters are unavailable on this Mac.")
                                 .font(.system(size: 12)).foregroundStyle(.secondary)
@@ -233,7 +235,7 @@ struct MetricPopover: View {
                                 .frame(maxWidth: .infinity, minHeight: 120)
                         }
                     }
-                    ForEach(Array(filteredProcesses.enumerated()), id: \.element.id) { index, process in
+                    ForEach(Array(processes.enumerated()), id: \.element.id) { index, process in
                         ProcessRow(
                             process: process,
                             rank: index + 1,
@@ -320,7 +322,7 @@ struct MetricPopover: View {
             }
             .onChange(of: displayedProcesses) { _, _ in
                 guard let pid = selectedProcess, !isScrolling,
-                      filteredProcesses.contains(where: { $0.pid == pid }) else { return }
+                      processes.contains(where: { $0.pid == pid }) else { return }
                 guard selectedRowFrame.isNull || selectedRowFrame.minY < 8 || selectedRowFrame.maxY > 258 else { return }
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     proxy.scrollTo(pid, anchor: .center)
@@ -343,11 +345,12 @@ struct MetricPopover: View {
     }
 
     private var summaryDetail: String {
+        guard hasValue else { return "Unavailable" }
         switch metric {
-        case .cpu: ""
-        case .gpu: hasValue ? "" : "Unavailable"
+        case .cpu: return ""
+        case .gpu: return store.snapshot.gpuSource ?? ""
         case .memory:
-            "\(MetricsStore.formatBytes(store.snapshot.memoryUsed)) of \(MetricsStore.formatBytes(store.snapshot.memoryTotal))"
+            return "\(MetricsStore.formatBytes(store.snapshot.memoryUsed)) of \(MetricsStore.formatBytes(store.snapshot.memoryTotal))"
         }
     }
 
@@ -724,8 +727,8 @@ private struct ProcessRow: View {
             }
             .buttonStyle(.plain)
             .focusable(false)
-            .disabled(!process.isRunning)
-            .opacity(hovered && process.isRunning ? 1 : 0)
+            .disabled(!process.isRunning || process.start == nil)
+            .opacity(hovered && process.isRunning && process.start != nil ? 1 : 0)
             .onHover { quitHovered = $0 }
             .help("Force Quit \(process.name)")
             .accessibilityLabel("Force Quit \(process.name)")
